@@ -13,6 +13,63 @@ import type Client from './Client.js';
 import type DataStore from '../utils/DataStore.js';
 
 /**
+ * YouTube stops honoring a screen Id secret after a while: in December 2026 a stored
+ * secret 14 days old had YouTube Music ignore the receiver's state again (the first video
+ * plays, the app then shows 0:00 and a play button), without any error. A stored screen Id
+ * whose secret is older than this is not reused; a fresh one is generated instead.
+ */
+const SCREEN_ID_SECRET_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * The time (ms) a screen Id secret was created, or `null` if it can't be read. The secret is
+ * a base64-encoded protobuf message whose field 2 is a timestamp ({ 1: seconds, 2: nanos }).
+ */
+function getScreenIdSecretCreationTime(secret: string): number | null {
+  function* fields(buf: Buffer): Generator<[number, number | Buffer]> {
+    let i = 0;
+    const varint = (): number => {
+      let v = 0;
+      for (let m = 1; ; m *= 128) {
+        if (i >= buf.length) {
+          throw Error('Truncated varint');
+        }
+        const b = buf[i++];
+        v += (b & 127) * m;
+        if (b < 128) {
+          return v;
+        }
+      }
+    };
+    while (i < buf.length) {
+      const key = varint();
+      const field = Math.floor(key / 8);
+      switch (key % 8) {
+        case 0: yield [ field, varint() ]; break;
+        case 1: i += 8; break;
+        case 2: { const len = varint(); yield [ field, buf.subarray(i, i + len) ]; i += len; break; }
+        case 5: i += 4; break;
+        default: throw Error('Unknown wire type');
+      }
+    }
+  }
+  try {
+    for (const [ field, value ] of fields(Buffer.from(secret, 'base64'))) {
+      if (field === 2 && Buffer.isBuffer(value)) {
+        for (const [ f, seconds ] of fields(value)) {
+          if (f === 1 && typeof seconds === 'number' && seconds > 0) {
+            return seconds * 1000;
+          }
+        }
+      }
+    }
+  }
+  catch (_error) {
+    // Unknown format
+  }
+  return null;
+}
+
+/**
  * @internal
  *
  * Data obtained from YouTube specific to a {@link Screen}.
@@ -157,9 +214,14 @@ export default class Session extends EventEmitter {
       if (storedMdxContext) {
         this.#bindParams.updateWithMdxContext(storedMdxContext);
       }
-      // A screen Id stored without a secret (by an earlier version) is not used:
-      // a fresh one, with a secret, is generated instead.
-      if (storedMdxContext?.screenId && storedMdxContext.screenIdSecret) {
+      // A screen Id stored without a secret (by an earlier version), or with a secret
+      // YouTube may no longer honor, is not used: a fresh one is generated instead.
+      const secretCreated = storedMdxContext?.screenIdSecret ? getScreenIdSecretCreationTime(storedMdxContext.screenIdSecret) : null;
+      const isSecretExpired = secretCreated !== null && Date.now() - secretCreated >= SCREEN_ID_SECRET_MAX_AGE_MS;
+      if (isSecretExpired) {
+        this.#logger.debug(`[yt-cast-receiver] (${this.#client.name}) Stored screen ID secret was created ${new Date(secretCreated).toISOString()} - generating a new screen ID.`);
+      }
+      if (storedMdxContext?.screenId && storedMdxContext.screenIdSecret && !isSecretExpired) {
         this.#setScreenId(storedMdxContext.screenId, storedMdxContext.screenIdSecret);
         isScreenIdFromDataStore = true;
       }
